@@ -29,7 +29,8 @@ Nodes, parameters, interfaces, conventions: [docs/API.md](docs/API.md).
    side (`observation_points`: camera point and looked-at point); at each point
    `scene_updater_wrist/acquire` runs YOLO and updates `scene_db` (optionally
    also a fixed camera, `fixed_updater`). Images must be upright: YOLO (COCO)
-   does not recognize cups seen from above or upside down.
+   does not recognize cups seen from above or upside down (an open-vocabulary
+   YOLOE model is more tolerant, see [Open-vocabulary detection](#open-vocabulary-detection-yoloe)).
 2. **Planning scene**: the `scene_db` boxes (extended down to the table) and the
    basket go into the MoveIt scene, used by `collision_checker_server`.
 3. **Choose** the free object in `pick_region` closest to the TCP. YOLO may
@@ -79,7 +80,8 @@ Packages of `~/projects/ros2_ws`: `sharework_cell` (with `sharework_gazebo`),
 `CNR_PARAM_ROOT_DIRECTORY`, `IK_SOLVER_LOGGER_CONFIG_PATH`.
 
 The first start downloads the object models from Gazebo Fuel (internet
-needed, cached in `~/.gz/fuel`) and the YOLO weights.
+needed, cached in `~/.gz/fuel`) and the YOLO weights (with YOLOE also its text
+model).
 
 ```bash
 cd ~/projects/ros2_ws
@@ -168,11 +170,58 @@ Differences from the simulation (`config/real/pick_and_place.yaml`):
 - **pick region, support height, observation points, search box and basket
   are the values of the Gazebo world: measure them on the real table**;
 - YOLO `confidence_threshold` 0.5 (`config/real/detector.yaml`, 0.35 on
-  rendered images): tune it on the camera images.
+  rendered images): tune it on the camera images. Record a few frames of the
+  wrist camera with the objects on the table and check them offline:
+
+  ```bash
+  ros2 run yolo_rgbd_detector save_rgbd --camera wrist --name two_cups \
+      --classes cup bowl --expected cup=2 bowl=0      # -> ~/.ros/yolo_rgbd_samples/
+  ros2 run yolo_rgbd_detector detect_folder --data ~/.ros/yolo_rgbd_samples \
+      --params-file $CFG/detector.yaml                # -> ~/.ros/yolo_rgbd_detection_test/
+  ```
+
+  (`detect_folder` needs Ultralytics: run it in the detector environment;
+  `save_rgbd` does not.) See the `yolo_rgbd_detector` README, *Test on recorded
+  frames*.
 
 `services_real.launch.py` starts the `scene_db` nodes with
 `PYTHONNOUSERSITE=1`: a newer scipy in `~/.local` does not work with the numpy
 of Ubuntu 22.04, the system `python3-scipy` does.
+
+## Open-vocabulary detection (YOLOE)
+
+`yolo_rgbd_detector` also runs open-vocabulary models: with YOLOE the
+`classes` of `config/scene.yaml` are free-text prompts instead of COCO names,
+so objects outside COCO can be picked (`"screwdriver"`, `"cardboard box"`,
+`"red cup"`). The detected `class_name` is the prompt.
+
+In `config/detector.yaml` (simulation) or `config/real/detector.yaml`:
+
+```yaml
+yolo_rgbd_detector:
+  ros__parameters:
+    model: "yoloe-11s-seg.pt"   # or yoloe-11m-seg.pt / yoloe-11l-seg.pt
+    vocabulary: "auto"          # open for YOLO-World / YOLOE models
+    classes: ["cup", "bowl"]    # default prompts (the updaters send their own)
+```
+
+- Use the `-seg` models: they give masks, as `yolo11s-seg`. YOLO-World
+  (`yolov8s-worldv2.pt`) also works but has no masks (worse 3D boxes).
+- Prompt-free models (`yoloe-*-seg-pf.pt`) have a fixed vocabulary: not useful
+  here.
+- Every class must be named in the request or in `classes`: with an empty list
+  the detector answers with an error.
+- The prompts are encoded by a text model when the set of classes changes
+  (about 0.5 s on CPU, then cached): keep the same `classes` in the updaters.
+- The first start downloads the YOLOE weights and the text model, and needs
+  the `clip` package (`pip install git+https://github.com/ultralytics/CLIP.git`):
+  do it once with network in the detector environment (`~/venvs/yolo`, or the
+  pixi environment of `detector_ws`). Ultralytics must be recent enough to
+  have YOLOE (`python -c "from ultralytics import YOLOE"`).
+- Scores differ from the COCO models: tune `confidence_threshold` again
+  (`save_rgbd` / `detect_folder`, see [Real cell](#real-cell)). Close prompts
+  (`cup` and `mug`) can still report one object twice: the duplicate handling
+  of step 3 applies.
 
 ## Launch files
 
@@ -193,15 +242,16 @@ of Ubuntu 22.04, the system `python3-scipy` does.
 | `config/pick_and_place.yaml` | Task parameters: frames, observation points, grasp views, pick region, basket, speeds |
 | `config/objects.yaml` | Graspable objects (model and link names): one DetachableJoint each |
 | `config/scene.yaml` | `scene_db`, `scene_updater_wrist`, `scene_updater_fixed` (classes `cup`, `bowl`) |
-| `config/detector.yaml` | `yolo_rgbd_detector` for rendered images (`yolo11s-seg`: the nano model misses the cups) |
+| `config/detector.yaml` | `yolo_rgbd_detector` for rendered images (`yolo11s-seg`: the nano model misses the cups; for YOLOE see [Open-vocabulary detection](#open-vocabulary-detection-yoloe)) |
 | `config/vgn.yaml` | `vgn_grasp_server` |
 | `config/ik_solver.yaml` | `ur_ik_solver`: `ur10e_base_link` → `ur10e_tool0`, ±15° about the tool axis |
 | `config/mirrt_star.yaml`, `collision_checker.yaml`, `time_parametrization.yaml` | Planner chain |
 | `config/real/*.yaml` | Real cell: `pick_and_place`, `detector`, `vgn` (see [Real cell](#real-cell)) |
 
 Adding an object: an `<include>` in `worlds/picking.sdf` and a line in
-`config/objects.yaml` (YOLO with COCO weights only knows COCO classes; add the
-class to `classes` in `config/scene.yaml`). Moving the basket: world and
+`config/objects.yaml`, and its class in `classes` of `config/scene.yaml`. With
+the default COCO weights only COCO classes are found; with YOLOE any
+text prompt (see [Open-vocabulary detection](#open-vocabulary-detection-yoloe)). Moving the basket: world and
 `basket_*` parameters together.
 
 ## Tests
